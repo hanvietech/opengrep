@@ -430,11 +430,26 @@ let mk_taint_spec_match_preds rule matches =
 let default_effect_handler _fun_name new_effects = new_effects
 
 let taint_config_of_target ~per_file_formula_cache
-    ?(handle_effects = default_effect_handler) xconf (xtarget : Xtarget.t)
-    ({ mode = `Taint spec; _ } as rule : R.taint_rule) =
+    ?(handle_effects = default_effect_handler) ?extra_sinks xconf
+    (xtarget : Xtarget.t) ({ mode = `Taint spec; _ } as rule : R.taint_rule) =
   let lang = Xlang.to_lang_exn xtarget.xlang in
   let file = xtarget.path.internal_path_to_content in
-  match spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget rule with
+  let with_extra_sinks ((matches : spec_matches), expls) =
+    (* Jikimi: sinks contributed by functions of other files (see
+       Jikimi_interfile). Only asked for when the file has sources. *)
+    match (extra_sinks, matches.sources) with
+    | None, _
+    | _, [] ->
+        (matches, expls)
+    | Some f, _ -> (
+        match f matches with
+        | [] -> (matches, expls)
+        | more -> ({ matches with sinks = matches.sinks @ more }, expls))
+  in
+  match
+    spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget rule
+    |> with_extra_sinks
+  with
   | { sinks = []; _ }, _
   | { sources = []; _ }, _ -> None
   | spec_matches, expls ->

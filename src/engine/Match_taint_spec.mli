@@ -45,14 +45,31 @@ val taint_config_of_rule :
   Rule.taint_rule ->
   (Taint_rule_inst.t * spec_matches * Matching_explanation.t list) option
 
-(** Reuse the parser's target, its language, and any partial-parse locations. *)
+(** Reuse the parser's target, its language, and any partial-parse locations.
+    Jikimi: [extra_sinks], when given and the target has sources, adds sink
+    matches to the ones the rule's own `pattern-sinks` found (see
+    Jikimi_interfile). *)
 val taint_config_of_target :
   per_file_formula_cache:Formula_cache.t ->
   ?handle_effects:Taint_rule_inst.effects_handler ->
+  ?extra_sinks:
+    (spec_matches -> (Range_with_metavars.t * Rule.taint_sink) list) ->
   Match_env.xconfig ->
   Xtarget.t ->
   Rule.taint_rule ->
   (Taint_rule_inst.t * spec_matches * Matching_explanation.t list) option
+
+(* Exposed for Jikimi_interfile: the matches of a rule's taint specs in a
+   target, and the predicates built from them. *)
+val spec_matches_of_taint_rule :
+  per_file_formula_cache:Formula_cache.t ->
+  Match_env.xconfig ->
+  Xtarget.t ->
+  Rule.taint_rule ->
+  spec_matches * Matching_explanation.t list
+
+val mk_taint_spec_match_preds :
+  Rule.rule -> spec_matches -> Taint_rule_inst.spec_predicates
 
 (* Exposed for Pro *)
 
