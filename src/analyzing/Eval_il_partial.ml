@@ -252,6 +252,26 @@ let rec eval_memo memo (env : env) (exp : IL.exp) : G.svalue =
 
 and eval_node memo (env : env) (exp : IL.exp) : G.svalue =
   match exp.e with
+  (* Jikimi: "ABC"[1] ==> "B" (a constant string read at a constant index,
+   * plain ASCII without escapes only), so that a branch on it folds. *)
+  | Fetch { base = Var _ as base; rev_offset = [ { o = Index idx; _ } ] } -> (
+      match
+        ( eval_lval env { IL.base; rev_offset = [] },
+          eval_memo memo env idx )
+      with
+      | G.Lit (G.String (_, (str, tok), _)), G.Lit (G.Int _ as li) -> (
+          match int_of_literal li with
+          | Some i64
+            when Int64.compare i64 0L >= 0
+                 && Int64.compare i64 (Int64.of_int (String.length str)) < 0
+                 && String.for_all
+                      (fun c -> Char.code c < 128 && not (Char.equal c '\\'))
+                      str ->
+              G.Lit
+                (literal_of_string ~tok
+                   (String.make 1 str.[Int64.to_int i64]))
+          | _ -> G.NotCst)
+      | _ -> G.NotCst)
   | Fetch lval -> eval_lval env lval
   | Literal li -> G.Lit li
   (* Python: cond and <then-exp> or <else-exp> *)

@@ -1038,6 +1038,21 @@ let parse_one_rule ~rewrite_rule_ids (i : int) (rule : G.expr) :
     Parse_rule_formula.check_no_negated_member env (R.formulas_of_mode mode)
   in
   let/ metadata_opt = take_opt_no_env rd (generic_to_json rule_id) "metadata" in
+  (* Jikimi: a taint rule also gets the engine-wide sanitizers of its
+   * language(s), after its own. See Jikimi_builtin_sanitizers. *)
+  let mode : R.mode =
+    match mode with
+    | `Taint spec ->
+        `Taint
+          (Jikimi_builtin_sanitizers.extend
+             ~parse_sanitizer:(parse_taint_sanitizer ~is_old:true)
+             env ~metadata:metadata_opt ~rule_tok:tok spec)
+    | `Search _
+    | `Extract _
+    | `Steps _
+    | `SCA _ ->
+        mode
+  in
   let product = parse_product metadata_opt dep_formula_opt in
   let/ message, severity =
     match mode with

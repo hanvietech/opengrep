@@ -761,6 +761,31 @@ let get_signature_for_object graph caller_node db method_name arity =
       Shape_and_sig.(lookup_signature db callee_node arity)
   | None -> Shape_and_sig.lookup_signature db method_name arity
 
+(* Jikimi: the collection models are keyed by method name only (`get`,
+ * `remove`, `pop` with one argument: "the receiver taints the result"), so a
+ * static call such as `Paths.get(x)` or `Foo.get(x)` was read as a collection
+ * access and the taint of its argument was dropped. A receiver that is a
+ * type name is not a collection value: the name-only model is skipped and
+ * the call keeps the default (arguments taint the result). *)
+let receiver_is_type_name (lang : Lang.t) (obj : IL.name) : bool =
+  match lang with
+  | Lang.Java
+  | Kotlin
+  | Scala
+  | Csharp -> (
+      let s = fst obj.ident in
+      String.length s > 0
+      && s.[0] >= 'A'
+      && s.[0] <= 'Z'
+      &&
+      match !(obj.id_info.id_resolved) with
+      | None -> true
+      | Some ((G.ImportedEntity _ | G.ImportedModule _ | G.TypeName | G.Global), _)
+        ->
+          true
+      | Some _ -> false)
+  | _ -> false
+
 (* Helper to fallback to builtin signature database if regular lookup fails *)
 let try_builtin_fallback env func_name arity result =
   match result with
@@ -895,7 +920,8 @@ let lookup_signature_with_object_context env fun_exp arity =
               let result = Shape_and_sig.lookup_signature db (Function_id.of_il_name qualified_name) arity in
               (* Try builtin fallback - first with qualified name, then with just method name *)
               let result = try_builtin_fallback env (fst qualified_name.ident) arity result in
-              try_builtin_fallback env (fst method_name.ident) arity result)
+              if receiver_is_type_name env.taint_inst.lang obj then result
+              else try_builtin_fallback env (fst method_name.ident) arity result)
       | _ -> None)
 
 (* If [fun_exp] resolves through the call graph to the function currently
@@ -1033,6 +1059,74 @@ let fix_poly_taint_with_field lang lval xtaint =
 (* Tainted *)
 (*****************************************************************************)
 
+(* Jikimi: checks in branch conditions.
+ *
+ * A `by-side-effect` sanitizer that matches inside a check (`x.matches(RE)`,
+ * `in_array($x, [...], true)`, `x =~ /re/`) cleans `x` from that point on,
+ * on every path. That is wrong on the path where the check FAILED:
+ *
+ *     if (!x.matches("^[a-z]+$")) { sink(x); }     // x is not validated
+ *
+ * We remember what such a sanitizer cleaned, per result of the check: the
+ * fresh variable a call instruction assigns (`_tmp = x.matches(RE)`, also
+ * through one wrapper call such as `String.valueOf(x).matches(RE)`), or the
+ * condition itself for operators (`x =~ re`). At a [TrueNode]/[FalseNode]
+ * where the condition makes that result known false, the taint is put back.
+ * When nothing is known (`A || check(x)` true, comparisons with other values,
+ * results kept in user variables) the old behaviour stays: clean.
+ *
+ * The state is per domain and reset per analysed function; losing it only
+ * falls back to the old behaviour. *)
+module Lit_eq = struct
+  (* fresh variable -> the comparison with a constant it holds *)
+  let key : (G.SId.t, IL.exp) Hashtbl.t Domain.DLS.key =
+    Domain.DLS.new_key (fun () -> Hashtbl.create 16)
+
+  let reset () = Hashtbl.reset (Domain.DLS.get key)
+end
+
+(* Jikimi: variables that hold a lambda (`capture := func() ... `is lowered
+ * to `_tmp = <lambda>; capture = _tmp`, so the variable that is later
+ * called is not the lambda's own name). *)
+module Lambda_alias = struct
+  type t = {
+    tbl : (G.SId.t, IL.name * IL.fun_cfg) Hashtbl.t;
+    mutable depth : int;
+  }
+
+  let key = Domain.DLS.new_key (fun () -> { tbl = Hashtbl.create 16; depth = 0 })
+  let reset () =
+    let st = Domain.DLS.get key in
+    Hashtbl.reset st.tbl;
+    st.depth <- 0
+
+  let add (var : IL.name) v = Hashtbl.replace (Domain.DLS.get key).tbl var.sid v
+  let find (var : IL.name) = Hashtbl.find_opt (Domain.DLS.get key).tbl var.sid
+end
+
+module Check_log = struct
+  type entry = { lval : IL.lval; taints : Taints.t; shape : S.shape }
+
+  type t = {
+    mutable current : entry list;
+        (** cleaned by side-effect while the current node is evaluated *)
+    by_tmp : (G.SId.t, entry list) Hashtbl.t;
+    mutable by_cond : (IL.exp * entry list) list;
+  }
+
+  let key =
+    Domain.DLS.new_key (fun () ->
+        { current = []; by_tmp = Hashtbl.create 16; by_cond = [] })
+
+  let get () = Domain.DLS.get key
+
+  let reset () =
+    let t = get () in
+    t.current <- [];
+    Hashtbl.reset t.by_tmp;
+    t.by_cond <- []
+end
+
 let sanitize_lval_by_side_effect lang lval_env sanitizer_pms lval =
   let lval_is_now_safe =
     (* If the l-value is an exact match (overlap > 0.99) for a sanitizer
@@ -1044,7 +1138,26 @@ let sanitize_lval_by_side_effect lang lval_env sanitizer_pms lval =
         m.spec.sanitizer_by_side_effect && TM.is_exact m)
       sanitizer_pms
   in
-  if lval_is_now_safe then Lval_env.clean lang lval_env lval else lval_env
+  if lval_is_now_safe then (
+    (* only the sanitizers known to be one check expression, see
+     * Jikimi_builtin_sanitizers.is_check_entry *)
+    let is_check =
+      List.exists
+        (fun (m : R.taint_sanitizer TM.t) ->
+          m.spec.sanitizer_by_side_effect && TM.is_exact m
+          && String.starts_with ~prefix:"jikimi-builtin:check:"
+               m.spec.sanitizer_id)
+        sanitizer_pms
+    in
+    (match
+       if is_check then Lval_env.find_lval_poly lang lval_env lval else None
+     with
+    | Some (taints, shape) ->
+        let log = Check_log.get () in
+        log.current <- { Check_log.lval; taints; shape } :: log.current
+    | None -> ());
+    Lval_env.clean lang lval_env lval)
+  else lval_env
 
 (* Check if an expression is sanitized, if so returns `Some' and otherise `None'.
    If the expression is of the form `x.a.b.c` then we try to sanitize it by
@@ -3085,7 +3198,7 @@ let pattern_leaves_with_offsets ~(lang : Lang.t) (pat : AST_generic.pattern) :
   in
   List.rev (go [] pat [])
 
-let mk_lambda_in_env env lcfg =
+let mk_lambda_in_env ?(param_taints = Taints.empty) env lcfg =
   (* We do some processing of the lambda parameters but it's mainly
    * to enable taint propagation, e.g.
    *
@@ -3115,6 +3228,9 @@ let mk_lambda_in_env env lcfg =
            let taints, shape, lval_env =
              check_tainted_var { env with lval_env } var
            in
+           (* Jikimi: [param_taints] are the taints of the collection the
+            * lambda is iterated over (see [do_lambdas]). *)
+           let taints = Taints.union taints param_taints in
            lval_env
            |> Lval_env.add_lval_shape env.taint_inst.lang (LV.lval_of_var var)
                 taints shape)
@@ -3214,6 +3330,289 @@ let recognised_guards (env : env) ~(negated : bool) (params : IL.param list)
                          Effect_guard.is_length_atom l.atom.node)))
   else []
 
+(* Jikimi: calls that never return (they end the process or the request).
+ * The path after them is unreachable, like after `return`/`throw`: without
+ * this, `if (!check($x)) { exit; }` joins the failed-check path back into
+ * the code below. Names are matched as written (no resolution); a project
+ * function with one of these names that does return costs the findings after
+ * the call on that path. *)
+let is_noreturn_call (lang : Lang.t) (x : IL.instr) : bool =
+  let dotted (e : IL.exp) : string list option =
+    match e.e with
+    | Fetch { base = Var name; rev_offset } ->
+        let rec dots acc = function
+          | [] -> Some acc
+          | { IL.o = Dot n; _ } :: rest -> dots (fst n.ident :: acc) rest
+          | _ -> None
+        in
+        dots [] rev_offset |> Option.map (fun ds -> fst name.ident :: ds)
+    | _ -> None
+  in
+  match x.i with
+  | Call (_, callee, _) -> (
+      match (lang, dotted callee) with
+      | Lang.Php, Some [ ("exit" | "die" | "abort") ] -> true
+      | (Lang.Js | Lang.Ts), Some [ "process"; "exit" ] -> true
+      | (Lang.Python | Lang.Python2 | Lang.Python3),
+        Some
+          ( [ ("exit" | "quit" | "abort") ]
+          | [ "sys"; "exit" ]
+          | [ "os"; ("_exit" | "abort") ]
+          | [ "flask"; "abort" ] ) ->
+          true
+      | Lang.Java, Some [ "System"; "exit" ] -> true
+      | Lang.Ruby, Some [ ("exit" | "exit!" | "abort" | "halt" | "raise" | "fail") ] -> true
+      | Lang.Go, Some ([ "os"; "Exit" ] | [ "log"; ("Fatal" | "Fatalf" | "Fatalln" | "Panic" | "Panicf" | "Panicln") ])
+        ->
+          true
+      | Lang.Csharp, Some [ "Environment"; ("Exit" | "FailFast") ] -> true
+      | _ -> false)
+  | _ -> false
+
+(* Jikimi (see [Check_log]): the fresh variable an expression reads, if any. *)
+let check_tmp_of_exp (e : IL.exp) : IL.name option =
+  match e.e with
+  | Fetch { base = Var name; rev_offset = [] }
+    when String.equal (fst name.ident) "_tmp" ->
+      Some name
+  | _ -> None
+
+(* What a call instruction that assigns a fresh variable cleaned by
+ * side-effect, itself or (one wrapper call) through the fresh variables it
+ * reads as receiver or argument. *)
+let record_check_of_instr (x : IL.instr) : unit =
+  let log = Check_log.get () in
+  let own = log.current in
+  log.current <- [];
+  match x.i with
+  | Call (Some { base = Var res; rev_offset = [] }, callee, args)
+    when String.equal (fst res.ident) "_tmp" -> (
+      (* `Pattern.compile(RE).matcher(x).matches()`, `schema.call(k: x).success?`:
+       * through a receiver only for methods whose result means "it is valid"
+       * (not `fails()`, `hasErrors()`, ...) *)
+      let receiver =
+        match callee.e with
+        | Fetch { base = Var name; rev_offset = [ { o = Dot m; _ } ] }
+          when String.equal (fst name.ident) "_tmp"
+               && List.mem (fst m.ident)
+                    [
+                      "matches"; "find"; "lookingAt"; "test"; "success?";
+                      "valid?"; "isValid"; "is_valid"; "passes"; "isEmpty";
+                      "empty?"; "contains"; "includes"; "include?"; "has";
+                      "equals"; "equalsIgnoreCase"; "startsWith"; "start_with?";
+                      "match"; "match?";
+                    ] ->
+            [ name ]
+        | _ -> []
+      in
+      let read =
+        receiver
+        @ (args
+          |> List_.filter_map (fun arg ->
+                 check_tmp_of_exp (IL_helpers.exp_of_arg arg)))
+      in
+      let inherited =
+        read
+        |> List.concat_map (fun (name : IL.name) ->
+               Hashtbl.find_opt log.by_tmp name.sid ||| [])
+      in
+      match own @ inherited with
+      | [] -> Hashtbl.remove log.by_tmp res.sid
+      | entries -> Hashtbl.replace log.by_tmp res.sid entries)
+  | _ -> ()
+
+let record_check_of_cond (cond : IL.exp) : unit =
+  let log = Check_log.get () in
+  let own = log.current in
+  log.current <- [];
+  log.by_cond <-
+    (match own with
+    | [] -> List.filter (fun (e, _) -> not (phys_equal e cond)) log.by_cond
+    | entries ->
+        (cond, entries) :: List.filter (fun (e, _) -> not (phys_equal e cond)) log.by_cond)
+
+(* Jikimi: on the branch where `x == "literal"` holds, x is that constant.
+ * `unless p && (p == BASE || p.start_with?(BASE + "/"))` left p tainted on
+ * the path where the equality made the containment check unnecessary. *)
+let rec clean_on_literal_equality (lang : Lang.t) (cond : IL.exp) (truth : bool)
+    (lval_env : Lval_env.t) : Lval_env.t =
+  let is_const (e : IL.exp) =
+    match e.e with
+    | Literal (G.String _ | G.Int _ | G.Bool _ | G.Char _ | G.Atom _) -> true
+    | _ -> false
+  in
+  let clean (a : IL.exp) (b : IL.exp) =
+    match (a.e, b.e) with
+    | Fetch ({ base = Var _; rev_offset = [] } as lval), _ when is_const b ->
+        Lval_env.clean lang lval_env lval
+    | _, Fetch ({ base = Var _; rev_offset = [] } as lval) when is_const a ->
+        Lval_env.clean lang lval_env lval
+    | _ -> lval_env
+  in
+  match cond.e with
+  | Fetch { base = Var tmp; rev_offset = [] }
+    when String.equal (fst tmp.ident) "_tmp" -> (
+      match Hashtbl.find_opt (Domain.DLS.get Lit_eq.key) tmp.sid with
+      | Some e -> clean_on_literal_equality lang e truth lval_env
+      | None -> lval_env)
+  | Operator ((G.Not, _), [ Unnamed e1 ]) ->
+      clean_on_literal_equality lang e1 (not truth) lval_env
+  | Operator (((G.Eq | G.PhysEq), _), [ Unnamed a; Unnamed b ]) when truth ->
+      clean a b
+  | Operator (((G.NotEq | G.NotPhysEq), _), [ Unnamed a; Unnamed b ])
+    when not truth ->
+      clean a b
+  | _ -> lval_env
+
+(* The variable a comparison with a constant is about: `x == "lit"`, or a
+ * fresh variable holding such a comparison. *)
+let rec literal_equality_var (e : IL.exp) : IL.name option =
+  let is_const (e : IL.exp) =
+    match e.e with
+    | Literal (G.String _ | G.Int _ | G.Bool _ | G.Char _ | G.Atom _) -> true
+    | _ -> false
+  in
+  match e.e with
+  | Operator (((G.Eq | G.PhysEq), _), [ Unnamed a; Unnamed b ]) -> (
+      match (a.e, b.e) with
+      | Fetch { base = Var x; rev_offset = [] }, _ when is_const b -> Some x
+      | _, Fetch { base = Var x; rev_offset = [] } when is_const a -> Some x
+      | _ -> None)
+  | Fetch { base = Var tmp; rev_offset = [] }
+    when String.equal (fst tmp.ident) "_tmp" -> (
+      match Hashtbl.find_opt (Domain.DLS.get Lit_eq.key) tmp.sid with
+      | Some e' when not (phys_equal e' e) -> literal_equality_var e'
+      | _ -> None)
+  | _ -> None
+
+(* The env of the branch where [cond] evaluated to [truth]: taint that a
+ * check cleaned is put back when [cond] makes the check's result false. *)
+let restore_failed_checks (lang : Lang.t) (cond : IL.exp) (truth : bool)
+    (lval_env : Lval_env.t) : Lval_env.t =
+  let log = Check_log.get () in
+  if Hashtbl.length log.by_tmp =|= 0 && List_.null log.by_cond then lval_env
+  else
+    let in_cond =
+      match List.find_opt (fun (e, _) -> phys_equal e cond) log.by_cond with
+      | Some (_, entries) -> entries
+      | None -> []
+    in
+    let failed = ref [] in
+    (* A check known to have passed cleans again: the taint may have been
+     * put back on a path that joined before this branch (the lowering of
+     * `c1(x) && c2(x)` evaluates c2 under `if (c1)`). *)
+    let passed = ref [] in
+    let of_tmp e =
+      match check_tmp_of_exp e with
+      | Some name -> Hashtbl.find_opt log.by_tmp name.sid ||| []
+      | None -> []
+    in
+    let bool_of_lit (e : IL.exp) : bool option =
+      match e.e with
+      | Literal (G.Bool (b, _)) -> Some b
+      | Literal (G.Null _) -> Some false
+      (* preg_match() === 1 / === 0 *)
+      | Literal (G.Int pi) when Lang.equal lang Lang.Php -> (
+          match Parsed_int.to_int_opt pi with
+          | Some 0 -> Some false
+          | Some 1 -> Some true
+          | _ -> None)
+      | _ -> None
+    in
+    (* [known e t]: [e] is known to be truthy ([t]) or falsy on this branch *)
+    let rec known (e : IL.exp) (t : bool) : unit =
+      if t then passed := of_tmp e @ !passed else failed := of_tmp e @ !failed;
+      match e.e with
+      | Operator ((G.Not, _), [ Unnamed e1 ]) -> known e1 (not t)
+      | Operator ((G.And, _), args) when t -> args |> List.iter (known_arg true)
+      | Operator ((G.Or, _), args) when not t ->
+          args |> List.iter (known_arg false)
+      (* `x == "lit" || check(x)` is true: x is the constant or passed the
+       * check. Only when every alternative is one of the two, about the
+       * same plain variable. *)
+      | Operator ((G.Or, _), args) when t -> (
+          let exps =
+            args |> List_.filter_map (function Unnamed e -> Some e | _ -> None)
+          in
+          let checks = exps |> List.concat_map of_tmp in
+          let var_of_entry (x : Check_log.entry) =
+            match x.lval with
+            | { base = Var name; rev_offset = [] } -> Some name
+            | _ -> None
+          in
+          match checks with
+          | first :: _ -> (
+              match var_of_entry first with
+              | Some v
+                when List.for_all
+                       (fun x ->
+                         match var_of_entry x with
+                         | Some v' -> IL.equal_name v v'
+                         | None -> false)
+                       checks
+                     && List.length exps =|= List.length args
+                     && List.for_all
+                          (fun e ->
+                            (not (List_.null (of_tmp e)))
+                            ||
+                            match literal_equality_var e with
+                            | Some v' -> IL.equal_name v v'
+                            | None -> false)
+                          exps ->
+                  passed := checks @ !passed
+              | _ -> ())
+          | [] -> ())
+      | Operator (((G.Eq | G.PhysEq), _), [ Unnamed a; Unnamed b ]) -> (
+          match (bool_of_lit a, bool_of_lit b) with
+          | _, Some l -> known a (Bool.equal l t)
+          | Some l, _ -> known b (Bool.equal l t)
+          | None, None -> ())
+      | Operator (((G.NotEq | G.NotPhysEq), _), [ Unnamed a; Unnamed b ]) -> (
+          match (bool_of_lit a, bool_of_lit b) with
+          | _, Some l -> known a (not (Bool.equal l t))
+          | Some l, _ -> known b (not (Bool.equal l t))
+          | None, None -> ())
+      (* the operator is the check: x =~ re, x in l (and their negations) *)
+      | Operator (((G.RegexpMatch | G.In), _), args) ->
+          args |> List.iter (operand (if t then passed else failed))
+      | Operator (((G.NotMatch | G.NotIn), _), args) ->
+          args |> List.iter (operand (if t then failed else passed))
+      | _ -> ()
+    and known_arg t = function
+      | Unnamed e -> known e t
+      | _ -> ()
+    and operand acc = function
+      | Unnamed e ->
+          acc :=
+            of_tmp e
+            @ (match e.e with
+              (* plain variables only: `x =~ re`, `x in l` *)
+              | Fetch { base = Var name; rev_offset = [] } ->
+                  List.filter
+                    (fun (x : Check_log.entry) ->
+                      match x.lval with
+                      | { base = Var name'; rev_offset = [] } ->
+                          IL.equal_name name name'
+                      | _ -> false)
+                    in_cond
+              | _ -> [])
+            @ !acc
+      | _ -> ()
+    in
+    known cond truth;
+    let lval_env =
+      !failed
+      |> List.fold_left
+           (fun lval_env (x : Check_log.entry) ->
+             Lval_env.add_lval_shape lang x.lval x.taints x.shape lval_env)
+           lval_env
+    in
+    !passed
+    |> List.fold_left
+         (fun lval_env (x : Check_log.entry) ->
+           Lval_env.clean lang lval_env x.lval)
+         lval_env
+
 let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
  fun enter_env ~fun_cfg
      (* the transfer function to update the mapping at node index ni *)
@@ -3225,10 +3624,12 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
   in
   let node = flow.graph#nodes#assoc ni in
   let env = { enter_env with lval_env = in' } in
+  (Check_log.get ()).current <- [];
   let out' : Lval_env.t =
     match node.F.n with
     | NInstr x ->
         let taints, shape, lval_env' = check_tainted_instr env x in
+        record_check_of_instr x;
         let opt_lval = LV.lval_of_instr_opt x in
         let lval_env' =
           match opt_lval with
@@ -3297,7 +3698,10 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
         | Some { IL.base = IL.Var name; _ } ->
             Lval_env.mark_reassigned name out_lval_env
         | _ -> out_lval_env)
-    | NCond (_tok, e)
+    | NCond (_tok, e) ->
+        let _taints, _shape, lval_env' = check_tainted_expr env e in
+        record_check_of_cond e;
+        lval_env'
     | NThrow (_tok, e) ->
         let _taints, _shape, lval_env' = check_tainted_expr env e in
         lval_env'
@@ -3310,6 +3714,8 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
     | TrueNode cond ->
         let pruned =
           prune_branch_if_unreachable env.taint_inst.lang cond true in'
+          |> restore_failed_checks env.taint_inst.lang cond true
+          |> clean_on_literal_equality env.taint_inst.lang cond true
         in
         recognised_guards env ~negated:false fun_cfg.params cond
         |> List.fold_left
@@ -3321,6 +3727,8 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
     | FalseNode cond ->
         let pruned =
           prune_branch_if_unreachable env.taint_inst.lang cond false in'
+          |> restore_failed_checks env.taint_inst.lang cond false
+          |> clean_on_literal_equality env.taint_inst.lang cond false
         in
         recognised_guards env ~negated:true fun_cfg.params cond
         |> List.fold_left
@@ -3337,8 +3745,128 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
     | NTodo _ ->
         in'
   in
-  let effects_lambdas, out' =
+  let effects_lambdas, out', lambda_returns =
     do_lambdas { env with lval_env = out' } fun_cfg.lambdas node
+  in
+  (* Jikimi: a closure that returns a value computed from captured
+   * variables, e.g.
+   *
+   *     capture := func() string { return strings.TrimSpace(v) }
+   *     data := capture()
+   *
+   * The lambda body is analyzed above with the environment of this node,
+   * so the taints reaching its `return` are those of the captured
+   * variables at the call. They were dropped: the result of the call only
+   * received the taints of the arguments. Here the call of a lambda (or of
+   * a method on a lambda value: `f.call`, `supplier.get()`) also gives
+   * its result the taints the lambda returns. *)
+  (match node.F.n with
+  | NInstr
+      {
+        i =
+          Assign
+            ( { base = Var tmp; rev_offset = [] },
+              ({ e = Operator (((G.Eq | G.PhysEq | G.NotEq | G.NotPhysEq), _), _); _ }
+               as cmp) );
+        _;
+      }
+    when String.equal (fst tmp.ident) "_tmp" ->
+      Hashtbl.replace (Domain.DLS.get Lit_eq.key) tmp.sid cmp
+  | _ -> ());
+  (match node.F.n with
+  | NInstr
+      {
+        i =
+          Assign
+            ( { base = Var x; rev_offset = [] },
+              { e = Fetch { base = Var l; rev_offset = [] }; _ } );
+        _;
+      } -> (
+      match IL.NameMap.find_opt l fun_cfg.lambdas with
+      | Some lcfg -> Lambda_alias.add x (l, lcfg)
+      | None -> (
+          match Lambda_alias.find l with
+          | Some v -> Lambda_alias.add x v
+          | None -> ()))
+  | _ -> ());
+  let lambda_returns =
+    match node.F.n with
+    | NInstr
+        {
+          i =
+            Call
+              ( Some _,
+                {
+                  e =
+                    Fetch
+                      {
+                        base = Var callee;
+                        rev_offset = [] | [ { o = Dot _; _ } ];
+                      };
+                  _;
+                },
+                _ );
+          _;
+        }
+      when not
+             (List.exists
+                (fun (lname, _) -> Int.equal (IL.compare_name lname callee) 0)
+                lambda_returns) -> (
+        let st = Domain.DLS.get Lambda_alias.key in
+        match Lambda_alias.find callee with
+        | Some (lname, lcfg) when st.depth < 2 ->
+            st.depth <- st.depth + 1;
+            let env' = { env with lval_env = out' } in
+            let effects, _, ret =
+              Fun.protect
+                ~finally:(fun () -> st.depth <- st.depth - 1)
+                (fun () ->
+                  fixpoint_lambda env.taint_inst env.func env.needed_vars lname
+                    lcfg
+                    (mk_lambda_in_env env' lcfg)
+                    ?signature_db:env.signature_db
+                    ?builtin_signature_db:env.builtin_signature_db
+                    ?call_graph:env.call_graph ())
+            in
+            env.effects_acc := Effects.union effects !(env.effects_acc);
+            (callee, ret) :: lambda_returns
+        | _ -> lambda_returns)
+    | _ -> lambda_returns
+  in
+  let out' =
+    match node.F.n with
+    | NInstr
+        {
+          i =
+            Call
+              ( Some lval,
+                {
+                  e =
+                    Fetch
+                      {
+                        base = Var callee;
+                        rev_offset = [] | [ { o = Dot _; _ } ];
+                      };
+                  _;
+                },
+                _ );
+          _;
+        } -> (
+        match
+          List.find_opt
+            (fun (lname, _) -> Int.equal (IL.compare_name lname callee) 0)
+            lambda_returns
+        with
+        | Some (_, taints) when not (Taints.is_empty taints) ->
+            let old =
+              match Lval_env.find_lval_poly env.taint_inst.lang out' lval with
+              | Some (ts, _) -> ts
+              | None -> Taints.empty
+            in
+            Lval_env.add_lval env.taint_inst.lang lval
+              (Taints.union old taints) out'
+        | _ -> out')
+    | _ -> out'
   in
   env.effects_acc := Effects.union effects_lambdas !(env.effects_acc);
   let env_at_exit = { env with lval_env = out' } in
@@ -3353,6 +3881,12 @@ let rec transfer : env -> fun_cfg:F.fun_cfg -> Lval_env.t D.transfn =
         ||| "")
         (Display_IL.short_string_of_node_kind node.F.n)
         (Lval_env.to_string in') (Lval_env.to_string out'));
+  let out' =
+    match node.F.n with
+    | NInstr x when is_noreturn_call env.taint_inst.lang x ->
+        Lval_env.mark_dead out'
+    | _ -> out'
+  in
   { D.in_env = in'; out_env = out' }
 
 (* In OSS, lambdas are mostly treated like statement blocks, that is, we
@@ -3386,15 +3920,65 @@ and do_lambdas env (lambdas : IL.lambdas_cfgs) node =
     Log.debug (fun m ->
         m "There are %d lambda(s) occurring in: %s" num_lambdas
           (Display_IL.short_string_of_node_kind node.F.n));
-  let effects_lambdas, out_envs_lambdas =
+  (* Jikimi: `xs.each { |t| data = t }`, `xs.forEach(t => { d = t })`. The
+   * block is analyzed here as a statement block with clean parameters, so
+   * an assignment of the element to an outer variable lost the taint of
+   * the collection (sinks inside the block are found through the
+   * higher-order-function model, assignments to captured variables are
+   * not). When the callee is one of the language's iteration methods, the
+   * parameters of a lambda passed to it start with the receiver's taints. *)
+  let receiver_taints (lambda_name : IL.name) =
+    match node.F.n with
+    | NInstr
+        {
+          i =
+            Call
+              ( _,
+                { e = Fetch { base; rev_offset = { o = Dot m; _ } :: rest }; _ },
+                args );
+          _;
+        }
+      when List.exists
+             (function
+               | Lang_config.MethodHOF { methods; _ } ->
+                   List.mem (fst m.ident) methods
+               | _ -> false)
+             (Lang_config.get env.taint_inst.lang).hof_configs
+           && List.exists
+                (fun arg ->
+                  match IL_helpers.exp_of_arg arg with
+                  | { e = Fetch { base = Var a; rev_offset = [] }; _ } ->
+                      Int.equal (IL.compare_name a lambda_name) 0
+                  | _ -> false)
+                args -> (
+        match
+          Lval_env.find_lval_poly env.taint_inst.lang env.lval_env
+            { base; rev_offset = rest }
+        with
+        | Some (taints, shape) ->
+            Taints.union taints (Shape.gather_all_taints_in_shape shape)
+        | None -> Taints.empty)
+    | _ -> Taints.empty
+  in
+  let effects_lambdas =
     lambdas_to_analyze
     |> List_.map (fun (lambda_name, lambda_cfg) ->
-           let lambda_in_env = mk_lambda_in_env env lambda_cfg in
+           let lambda_in_env =
+             mk_lambda_in_env ~param_taints:(receiver_taints lambda_name) env
+               lambda_cfg
+           in
            fixpoint_lambda env.taint_inst env.func env.needed_vars lambda_name
              lambda_cfg lambda_in_env ?signature_db:env.signature_db
              ?builtin_signature_db:env.builtin_signature_db
              ?call_graph:env.call_graph ())
-    |> List_.split
+  in
+  let lambda_returns =
+    List.map2
+      (fun (lname, _) (_, _, ret) -> (lname, ret))
+      lambdas_to_analyze effects_lambdas
+  in
+  let effects_lambdas, out_envs_lambdas =
+    effects_lambdas |> List_.map (fun (e, o, _) -> (e, o)) |> List_.split
   in
   let effects = Effects.union_list effects_lambdas in
   (* Restamp the lambda's upflowed effects with the enclosing function's
@@ -3441,11 +4025,11 @@ and do_lambdas env (lambdas : IL.lambdas_cfgs) node =
        *)
       env.lval_env
   in
-  (effects, out_env)
+  (effects, out_env, lambda_returns)
 
 and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
     ?signature_db ?builtin_signature_db ?call_graph () :
-    Effects.t * Lval_env.t =
+    Effects.t * Lval_env.t * Taints.t =
   Log.debug (fun m ->
       m "Analyzing lambda %s (%s)"
         (IL.str_of_name lambda_name)
@@ -3454,6 +4038,14 @@ and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
     fixpoint_aux taint_inst func ~needed_vars ~enter_lval_env:in_env
       ~in_lambda:(Some lambda_name) ~class_name:None ?signature_db
       ?builtin_signature_db ?call_graph lambda_cfg
+  in
+  let returned =
+    Effects.fold
+      (fun eff acc ->
+        match eff with
+        | Effect.ToReturn { data_taints; _ } -> Taints.union data_taints acc
+        | _ -> acc)
+      effects Taints.empty
   in
   let effects =
     effects
@@ -3478,7 +4070,7 @@ and fixpoint_lambda taint_inst func needed_vars lambda_name lambda_cfg in_env
         (Lval_env.to_string out_env)
         (IL.NameSet.show needed_vars)
         (Lval_env.to_string out_env'));
-  (effects, out_env')
+  (effects, out_env', returned)
 
 and fixpoint_aux taint_inst func ?(needed_vars = IL.NameSet.empty)
     ~enter_lval_env ~in_lambda ?class_name ?signature_db ?builtin_signature_db ?call_graph fun_cfg =
@@ -3900,5 +4492,8 @@ and (fixpoint :
 [@@profiling]
 
 let fixpoint taint_inst ?in_env ?name ?class_name ?signature_db ?builtin_signature_db ?call_graph fun_cfg =
+  Check_log.reset ();
+  Lambda_alias.reset ();
+  Lit_eq.reset ();
   fixpoint taint_inst ?in_env ?name ?class_name ?signature_db ?builtin_signature_db ?call_graph fun_cfg
 [@@profiling]

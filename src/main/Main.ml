@@ -120,6 +120,12 @@ let () =
         Array.mem "--experimental" argv
       in
       match argv0, experimental with
+      | ("jikimi-rule-engine" | "opengrep"), _
+        when Array.length argv = 2 && String.equal argv.(1) "--version" ->
+          CapConsole.print caps#stdout "1.30.2-jikimi.3"
+      | ("jikimi-rule-engine" | "opengrep"), _
+        when Array.length argv = 2 && String.equal argv.(1) "--jikimi-java-index" ->
+          Jikimi_java_index.run ()
       (* opengrep-cli a.k.a. osemgrep *)
       | "opengrep-cli", _
       (* In the long term (and in the short term on windows) we want to ship
@@ -127,10 +133,11 @@ let () =
        * wrapper script such as cli/bin/semgrep around it.
        *)
       | "opengrep", _
+      | "jikimi-rule-engine", _
       | _, true ->
           let exit_code =
             match argv0 with
-            | "opengrep" ->
+            | "opengrep" | "jikimi-rule-engine" ->
                 (* adding --experimental so we don't default back to pysemgrep *)
                 CLI.main
                   (caps :> CLI.caps)

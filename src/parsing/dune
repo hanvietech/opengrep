@@ -35,6 +35,21 @@
  (preprocess (pps ppx_profiling ppx_deriving.show))
 )
 
+; Jikimi: the default engine-wide taint sanitizers (see JIKIMI.md and
+; Jikimi_builtin_sanitizers.ml) are embedded from the JSON file in this
+; directory. Replace the JSON file and rebuild to change them.
+(rule
+ (targets Jikimi_builtin_sanitizers_data.ml)
+ (deps jikimi_builtin_sanitizers.json)
+ (action
+  (with-stdout-to
+   %{targets}
+   (progn
+    (echo
+     "(* Generated from jikimi_builtin_sanitizers.json, see the dune file. *)\nlet json = {jikimi_builtin_sanitizers|")
+    (cat %{deps})
+    (echo "|jikimi_builtin_sanitizers}\n")))))
+
 (rule
  (targets Parsing_stats_j.ml Parsing_stats_j.mli)
  (deps    Parsing_stats.atd)

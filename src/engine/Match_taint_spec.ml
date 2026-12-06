@@ -13,7 +13,6 @@
  * LICENSE for more details.
  *)
 open Common
-open Fpath_.Operators
 module Log = Log_tainting.Log
 module G = AST_generic
 module ME = Matching_explanation
@@ -221,21 +220,10 @@ let find_propagators_matches formula_cache (xconf : Match_env.xconfig)
 (* Spec matches *)
 (*****************************************************************************)
 
-let spec_matches_of_taint_rule ~per_file_formula_cache xconf file ast_and_errors
+let spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget
     ({ mode = `Taint spec; _ } as rule : R.taint_rule) =
-  let file = Fpath.v file in
   let formula_cache = per_file_formula_cache in
   let xconf = Match_env.adjust_xconfig_with_rule_options xconf rule.options in
-  let lazy_ast_and_errors = lazy ast_and_errors in
-  (* TODO: should this function just take a target, rather than a file? *)
-  let xtarget : Xtarget.t =
-    {
-      path = { origin = File file; internal_path_to_content = file };
-      xlang = rule.target_analyzer;
-      lazy_content = lazy (UFile.read_file file);
-      lazy_ast_and_errors;
-    }
-  in
   let (sources_ranges : (RM.t * R.taint_source) list), expls_sources =
     find_sources_ranges formula_cache xconf xtarget rule spec
   in
@@ -441,11 +429,12 @@ let mk_taint_spec_match_preds rule matches =
 
 let default_effect_handler _fun_name new_effects = new_effects
 
-let taint_config_of_rule ~per_file_formula_cache
-    ?(handle_effects = default_effect_handler) xconf lang file ast_and_errors
+let taint_config_of_target ~per_file_formula_cache
+    ?(handle_effects = default_effect_handler) xconf (xtarget : Xtarget.t)
     ({ mode = `Taint spec; _ } as rule : R.taint_rule) =
-  match spec_matches_of_taint_rule ~per_file_formula_cache xconf !!file
-      ast_and_errors rule with
+  let lang = Xlang.to_lang_exn xtarget.xlang in
+  let file = xtarget.path.internal_path_to_content in
+  match spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget rule with
   | { sinks = []; _ }, _
   | { sources = []; _ }, _ -> None
   | spec_matches, expls ->
@@ -468,3 +457,11 @@ let taint_config_of_rule ~per_file_formula_cache
             spec_matches,
             expls)
 [@@trace_trace]
+
+(* Older callers supply a parsed program explicitly. Preserve that API while
+   taking the language from the parser, including for multi-language rules. *)
+let taint_config_of_rule ~per_file_formula_cache ?handle_effects xconf lang file
+    ast_and_errors rule =
+  let target = Target.mk_regular (Xlang.of_lang lang) [ `SAST ] (Origin.File file) in
+  let xtarget = Xtarget.resolve_with_ast (lazy ast_and_errors) target in
+  taint_config_of_target ~per_file_formula_cache ?handle_effects xconf xtarget rule

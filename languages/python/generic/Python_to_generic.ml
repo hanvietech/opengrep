@@ -878,7 +878,55 @@ and case env = function
               (("CasePatWhen", x), [ G.E (to_gexpr cp); G.E (expr env g) ])
             |> G.e
       in
-      G.Case (x, H.expr_to_pattern (to_gexpr cp))
+      G.Case (x, class_patterns (H.expr_to_pattern (to_gexpr cp)))
+
+(* Jikimi: a class pattern `case C(a, k=b)` reaches us as a call expression
+ * wrapped in [OtherPat("ExprToPattern", …)], so its capture names were not
+ * bound and dataflow (e.g. taint) from the subject stopped there. Rewrite
+ * the calls whose arguments are all positional or all keyword into
+ * [PatConstructor] / [PatRecord] (nested patterns too), which the IL lowering
+ * already binds by destructuring the subject. Other shapes stay as they are. *)
+and class_patterns (p : G.pattern) : G.pattern =
+  let rec fix p =
+    match p with
+    | G.OtherPat (("ExprToPattern", _), [ G.E e ]) -> (
+        match class_pattern e with
+        | Some p' -> p'
+        | None -> p)
+    | G.PatTuple (l, ps, r) -> G.PatTuple (l, List_.map fix ps, r)
+    | G.PatList (l, ps, r) -> G.PatList (l, List_.map fix ps, r)
+    | G.PatAs (p1, x) -> G.PatAs (fix p1, x)
+    | G.PatDisj (a, b) -> G.PatDisj (fix a, fix b)
+    | p -> p
+  and class_pattern (e : G.expr) : G.pattern option =
+    match e.G.e with
+    | G.Call ({ e = G.N (G.Id _ as cls); _ }, (l, args, r)) when args <> [] -> (
+        let pos =
+          args |> List_.filter_map (function G.Arg a -> Some (arg a) | _ -> None)
+        in
+        let kwd =
+          args
+          |> List_.filter_map (function
+               | G.ArgKwd (id, a) -> Some ([ id ], arg a)
+               | _ -> None)
+        in
+        match (pos, kwd) with
+        | _, [] when Int.equal (List.length pos) (List.length args) ->
+            Some (G.PatConstructor (cls, pos))
+        | [], _ when Int.equal (List.length kwd) (List.length args) ->
+            Some (G.PatRecord (l, kwd, r))
+        | _ -> None)
+    | _ -> None
+  and arg (a : G.expr) : G.pattern =
+    match a.G.e with
+    | G.N (G.Id (("_", tok), _)) -> G.PatWildcard tok
+    | G.N (G.Id (id, info)) -> G.PatId (id, info)
+    | _ -> (
+        match class_pattern a with
+        | Some p -> p
+        | None -> fix (H.expr_to_pattern a))
+  in
+  fix p
 
 and ident_and_id_info env x =
   let x = name env x in

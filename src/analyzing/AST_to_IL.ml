@@ -2290,7 +2290,23 @@ and expr_aux env ?(void = false) g_expr : stmts * exp =
           let lval = lval_of_base (VarSpecial (var_special, tok)) in
           ([], mk_e (Fetch lval) eorig)
       | None -> impossible (G.E g_expr))
-  | G.SliceAccess (_, _) -> todo (G.E g_expr)
+  (* Jikimi: x[a:b:c] is a part of x, read like x[i] for an unknown i, so that
+   * taint and other facts of x reach the slice (it used to be a Fixme, which
+   * lost them). The bounds are evaluated for their side effects only: a slice
+   * of an untainted x is not tainted by its bounds. *)
+  | G.SliceAccess (e1orig, (_, (o1, o2, o3), _)) ->
+      let tok = G.fake "[:]" in
+      let ss_lv, lv1 = nested_lval env tok e1orig in
+      let ss_bounds =
+        [ o1; o2; o3 ]
+        |> List.concat_map (function
+             | None -> []
+             | Some e -> fst (expr env e))
+      in
+      let idx = mk_e (Fetch (fresh_lval tok)) NoOrig in
+      let offset' = { o = Index idx; oorig = SameAs g_expr } in
+      ( ss_lv @ ss_bounds,
+        mk_e (Fetch { lv1 with rev_offset = offset' :: lv1.rev_offset }) eorig )
   (* e1 ? e2 : e3 ==>
    *  pre: lval = e1;
    *       if(lval) { lval = e2 } else { lval = e3 }
@@ -2646,8 +2662,16 @@ and expr_lazy_op env op tok arg0 args eorig : stmts * exp =
     |> List.fold_left_map
          (fun (acc_ss, cond) argi ->
            let ssi, argi' = argument env argi in
+           (* Jikimi: `A || B` evaluates B when A is false (it used to be
+            * guarded by `if (A)` like `&&`), so that what B does (e.g. a check
+            * that sanitizes) is seen on the right path. *)
+           let guard =
+             match op with
+             | G.Or -> mk_e (Operator ((G.Not, tok), [ Unnamed cond ])) NoOrig
+             | _ -> cond
+           in
            let if_ss =
-             if ssi <> [] then [mk_s @@ If (tok, cond, ssi, [])]
+             if ssi <> [] then [mk_s @@ If (tok, guard, ssi, [])]
              else []
            in
            let condi =
@@ -3576,6 +3600,39 @@ and stmt_expr env ?g_expr st : stmts * exp =
         | Some e_gen -> SameAs e_gen
       in
       (ss @ jumps @ bodies @ break_label_s, mk_e (Fetch fresh) eorig)
+  (* Jikimi: a `try` used as an expression (Ruby `e1 rescue e2`,
+   * `x = begin ... rescue ... end`; Kotlin/Scala `val x = try { ... }`).
+   * It was lowered as statements plus an unknown value, so the value lost
+   * the taint of both the body and the handlers. The last expression of
+   * the body and of every handler is assigned to one fresh variable, which
+   * is the value of the whole expression. *)
+  | G.Try (t, body, catches, opt_else, opt_finally) ->
+      let id = ("_tmp", Tok.unsafe_fake_tok "_tmp") in
+      let id_info = G.empty_id_info () in
+      id_info.G.id_resolved := Some (G.LocalVar, G.SId.mk ());
+      let rec tail (st : G.stmt) : G.stmt =
+        match st.G.s with
+        | G.ExprStmt (e, sc) ->
+            G.s
+              (G.ExprStmt
+                 (G.e (G.Assign (G.e (G.N (G.Id (id, id_info))), t, e)), sc))
+        | G.Block (l, sts, r) -> (
+            match List.rev sts with
+            | last :: rev_init ->
+                G.s (G.Block (l, List.rev (tail last :: rev_init), r))
+            | [] -> st)
+        | _ -> st
+      in
+      let catches = List_.map (fun (ct, exn, cst) -> (ct, exn, tail cst)) catches in
+      let new_stmts =
+        stmt env (G.s (G.Try (t, tail body, catches, opt_else, opt_finally)))
+      in
+      let eorig =
+        match g_expr with
+        | None -> related_exp (G.e (G.StmtExpr st))
+        | Some e_gen -> SameAs e_gen
+      in
+      (new_stmts, mk_e (Fetch (lval_of_id_info id id_info)) eorig)
   | __else__ ->
       (* In any case, let's make sure the statement is in the IL translation
        * so that e.g. taint can do its job. *)
@@ -3762,7 +3819,16 @@ and no_switch_fallthrough : Lang.t -> bool = function
   | Crystal
   | Rust
   | Clojure
-  | Elixir ->
+  | Elixir
+  (* Jikimi: `match`/`when` of these languages never falls through either;
+   * without this a later case's assignment overwrote an earlier one's. *)
+  | Python
+  | Python2
+  | Python3
+  | Scala
+  | Kotlin
+  | Swift
+  | Ocaml ->
       true
   | _ -> false
 

@@ -45,6 +45,15 @@ val taint_config_of_rule :
   Rule.taint_rule ->
   (Taint_rule_inst.t * spec_matches * Matching_explanation.t list) option
 
+(** Reuse the parser's target, its language, and any partial-parse locations. *)
+val taint_config_of_target :
+  per_file_formula_cache:Formula_cache.t ->
+  ?handle_effects:Taint_rule_inst.effects_handler ->
+  Match_env.xconfig ->
+  Xtarget.t ->
+  Rule.taint_rule ->
+  (Taint_rule_inst.t * spec_matches * Matching_explanation.t list) option
+
 (* Exposed for Pro *)
 
 val range_of_any : AST_generic.any -> Range.t option
