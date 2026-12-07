@@ -122,7 +122,7 @@ let () =
       match argv0, experimental with
       | ("jikimi-rule-engine" | "opengrep"), _
         when Array.length argv = 2 && String.equal argv.(1) "--version" ->
-          CapConsole.print caps#stdout "1.30.2-jikimi.3"
+          CapConsole.print caps#stdout "1.30.2-jikimi.6"
       | ("jikimi-rule-engine" | "opengrep"), _
         when Array.length argv = 2 && String.equal argv.(1) "--jikimi-java-index" ->
           Jikimi_java_index.run ()

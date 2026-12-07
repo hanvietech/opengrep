@@ -220,18 +220,40 @@ let find_propagators_matches formula_cache (xconf : Match_env.xconfig)
 (* Spec matches *)
 (*****************************************************************************)
 
-let spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget
+let spec_matches_of_taint_rule ~per_file_formula_cache ?(need_sources = false)
+    ?sinks_or xconf xtarget
     ({ mode = `Taint spec; _ } as rule : R.taint_rule) =
   let formula_cache = per_file_formula_cache in
   let xconf = Match_env.adjust_xconfig_with_rule_options xconf rule.options in
   let (sources_ranges : (RM.t * R.taint_source) list), expls_sources =
     find_sources_ranges formula_cache xconf xtarget rule spec
   in
+  (* Jikimi (see Jikimi_interfile): with [need_sources], or with [sinks_or]
+   * when the rule's sinks do not match and [sinks_or] says no other sink is
+   * coming, the rest is not matched: such a target cannot have a finding.
+   * Neither is given unless the cross-file option is on. *)
+  let nothing sources =
+    ({ sources; propagators = []; sanitizers = []; sinks = [] }, [])
+  in
+  let early_sinks =
+    match (need_sources, sources_ranges, sinks_or) with
+    | true, [], _ -> `Stop
+    | _, _, None -> `Later
+    | _, _, Some more -> (
+        match find_sinks_ranges formula_cache xconf xtarget rule spec with
+        | [], _ when not (more sources_ranges) -> `Stop
+        | found -> `Found found)
+  in
+  match early_sinks with
+  | `Stop -> nothing sources_ranges
+  | (`Later | `Found _) as early_sinks ->
   let (propagators_ranges : propagator_match list) =
     find_propagators_matches formula_cache xconf xtarget rule spec.propagators
   in
   let (sinks_ranges : (RM.t * R.taint_sink) list), expls_sinks =
-    find_sinks_ranges formula_cache xconf xtarget rule spec
+    match early_sinks with
+    | `Found found -> found
+    | `Later -> find_sinks_ranges formula_cache xconf xtarget rule spec
   in
   let sanitizers_ranges, expls_sanitizers =
     match spec.sanitizers with
@@ -446,10 +468,19 @@ let taint_config_of_target ~per_file_formula_cache
         | [] -> (matches, expls)
         | more -> ({ matches with sinks = matches.sinks @ more }, expls))
   in
-  match
-    spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget rule
-    |> with_extra_sinks
-  with
+  let spec_matches =
+    match extra_sinks with
+    | None ->
+        spec_matches_of_taint_rule ~per_file_formula_cache xconf xtarget rule
+    | Some f ->
+        (* Sources first, then sinks: most targets that the cross-file
+           prefilter lets through have neither. *)
+        spec_matches_of_taint_rule ~per_file_formula_cache ~need_sources:true
+          ~sinks_or:(fun sources ->
+            f { sources; propagators = []; sanitizers = []; sinks = [] } <> [])
+          xconf xtarget rule
+  in
+  match spec_matches |> with_extra_sinks with
   | { sinks = []; _ }, _
   | { sources = []; _ }, _ -> None
   | spec_matches, expls ->

@@ -148,8 +148,7 @@ let is_relevant_rule_for_xtarget r xconf xtarget =
           (* Jikimi: a sink may be in a function of another file. *)
           match r.R.mode with
           | `Taint _ as mode ->
-              Jikimi_interfile.relevant_by_callees xconf xtarget
-                { r with mode }
+              Jikimi_interfile.relevant_by_callees xtarget { r with mode }
           | _ -> false)
   in
   if not is_relevant then

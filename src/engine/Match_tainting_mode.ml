@@ -352,7 +352,7 @@ let check_rule per_file_formula_cache (rule : R.taint_rule) match_hook
    * (i.e., add a "debugging" field to 'Report.match_result'). *)
   match
     Match_taint_spec.taint_config_of_target ~per_file_formula_cache
-      ~extra_sinks:(Jikimi_interfile.extra_sinks xconf xtarget rule)
+      ?extra_sinks:(Jikimi_interfile.extra_sinks xconf xtarget rule)
       xconf xtarget rule
   with
   | None -> (None, None)

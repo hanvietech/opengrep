@@ -60,9 +60,14 @@ val taint_config_of_target :
   (Taint_rule_inst.t * spec_matches * Matching_explanation.t list) option
 
 (* Exposed for Jikimi_interfile: the matches of a rule's taint specs in a
-   target, and the predicates built from them. *)
+   target, and the predicates built from them. [need_sources]: stop when no
+   source matches. [sinks_or]: stop when no sink matches and the function,
+   given the source matches, says that no other sink is coming. A stop
+   returns the matches found so far and no explanations. *)
 val spec_matches_of_taint_rule :
   per_file_formula_cache:Formula_cache.t ->
+  ?need_sources:bool ->
+  ?sinks_or:((Range_with_metavars.t * Rule.taint_source) list -> bool) ->
   Match_env.xconfig ->
   Xtarget.t ->
   Rule.taint_rule ->
