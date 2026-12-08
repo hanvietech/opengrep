@@ -222,6 +222,24 @@ jobs:
           export TREESITTER_LIBDIR=$(pwd)/libs/ocaml-tree-sitter-core/tree-sitter/lib
           export PCRE2_INCDIR="/usr/x86_64-w64-mingw32/sys-root/mingw/include/"
           export CYGWIN_ROOT_BIN="/usr/bin"
+          SYSROOT=/usr/x86_64-w64-mingw32/sys-root/mingw
+          # cygwin ships PCRE2 only as a DLL: build the same release (10.49,
+          # JIT on as in Homebrew) as a static archive from the pinned source.
+          if [ ! -f "$SYSROOT/lib/libpcre2-8.a" ]; then
+            curl -fsSL -o pcre2-10.49.tar.gz https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.gz
+            echo "929f0b20e62879252a15886b06c89f1edef61a363cbd5826fb041080a5e557ae  pcre2-10.49.tar.gz" | sha256sum -c -
+            tar xzf pcre2-10.49.tar.gz
+            (
+              cd pcre2-10.49
+              ./configure --host=x86_64-w64-mingw32 --prefix="$(pwd)/../_pcre2" \
+                --disable-shared --enable-static --enable-jit > ../pcre2-configure.log
+              make -j4 libpcre2-8.la > ../pcre2-make.log
+              cp .libs/libpcre2-8.a "$SYSROOT/lib/libpcre2-8.a"
+            )
+          fi
+          # Compile the PCRE2 stubs without dllimport.
+          sed -i 's|(flags (:standard) (:include c_flags.sexp) -O2 -fPIC -DPIC))|(flags (:standard) (:include c_flags.sexp) -O2 -fPIC -DPIC -DPCRE2_STATIC))|' libs/pcre2/src/dune
+          grep -n 'PCRE2_STATIC' libs/pcre2/src/dune
           # Hide the import libraries so that only static archives resolve.
           for dir in /usr/x86_64-w64-mingw32/sys-root/mingw/lib /usr/lib/gcc/x86_64-w64-mingw32/*; do
             for lib in gmp pcre2-8 zstd winpthread pthread stdc++; do
@@ -243,6 +261,9 @@ jobs:
         shell: bash
         run: |
           system_dll() {
+            case "$(echo "$1" | tr 'A-Z' 'a-z')" in
+              api-ms-win-*|ext-ms-win-*) return 0 ;;
+            esac
             [ -f "/cygdrive/c/Windows/System32/$1" ]
           }
           non_system_dlls() {
@@ -250,6 +271,12 @@ jobs:
               system_dll "$dll" || echo "$dll"
             done
           }
+          for f in _jikimi/dynamic.exe _jikimi/static.exe; do
+            if [ -f "$f" ]; then
+              echo "$f imports:"; x86_64-w64-mingw32-objdump -p "$f" | sed -n 's/^[[:space:]]*DLL Name: /  /p'
+              echo "$f non-system: $(non_system_dlls "$f" | tr '\n' ' ')"
+            fi
+          done
           pkg="jikimi-rule-engine-${ENGINE_VERSION}-windows-amd64"
           mkdir -p "_jikimi/$pkg"
           if [ -f _jikimi/static.exe ] && [ -z "$(non_system_dlls _jikimi/static.exe)" ]; then
