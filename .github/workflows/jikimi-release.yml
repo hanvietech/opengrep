@@ -1,0 +1,342 @@
+# Jikimi fork engine release (Windows x86_64).
+#
+# Builds the engine executable for Windows on the standard free runner and
+# publishes it to a GitHub Release of this fork as
+# jikimi-rule-engine-<version>-windows-amd64.zip plus SHA256SUMS.
+# The macOS arm64 archive is built on a maintainer Mac and uploaded to the
+# same release afterwards with MACOSX_DEPLOYMENT_TARGET=14.0; this workflow
+# does not build it.
+#
+# The build steps are adapted from build-test-windows-x86.yml (cygwin,
+# opam, tree-sitter, dune). Tests and wheels are left out.
+
+name: jikimi-release
+
+on:
+  push:
+    tags:
+      - "v*-jikimi.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.30.2-jikimi.6"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CYGWIN: winsymlinks:native
+  OPAMROOT: D:/.opam
+  DUNE_CACHE_ROOT: D:/dune
+  OPAMCONFIRMLEVEL: unsafe-yes
+  OPAM_VERSION: "2.5.1"
+  OCAML_VERSION: "5.5.0"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Check tag and derive version
+        shell: bash
+        run: |
+          case "$RELEASE_TAG" in
+            v*-jikimi.*) ;;
+            *) echo "unexpected tag: $RELEASE_TAG"; exit 1 ;;
+          esac
+          echo "ENGINE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Query and set SymlinkEvaluation
+        shell: pwsh
+        run: fsutil behavior set symlinkEvaluation R2L:1 R2R:1
+
+      - name: Set-up Git
+        run: >-
+          git config --global core.autocrlf input;
+          git config --system core.longpaths true;
+          git config --global fetch.parallel 50
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # ratchet:actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          submodules: true
+
+      - name: Set-up cygwin
+        uses: cygwin/cygwin-install-action@f2009323764960f80959895c7bc3bb30210afe4d # ratchet:cygwin/cygwin-install-action@v6
+        with:
+          install-dir: D:/cygwin
+          packages: curl,diffutils,m4,make,mingw64-i686-gcc-core,mingw64-i686-gcc-g++,mingw64-i686-openssl,mingw64-x86_64-gcc-core=13.4.0-1,mingw64-x86_64-gcc-g++=13.4.0-1,mingw64-x86_64-openssl=1.0.2u+za-1,patch,perl,rsync,unzip,zip,mingw64-x86_64-libssh2,mingw64-x86_64-nghttp2,mingw64-x86_64-pcre2,mingw64-x86_64-win-iconv,mingw64-x86_64-zstd,mingw64-x86_64-gettext,mingw64-x86_64-libidn2,mingw64-x86_64-curl,gnupg2,mingw64-x86_64-gmp
+
+      - name: Create BASH_ENV configuration
+        shell: bash
+        run: >-
+          echo "set -o igncr" >> bash_env.sh;
+          echo "set -eo pipefail" >> bash_env.sh
+
+      - name: Restore Dune cache
+        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf # ratchet:actions/cache@v4
+        with:
+          path: ${{ env.DUNE_CACHE_ROOT }}
+          key: jikimi-dune-${{ runner.os }}-${{ runner.arch }}-${{ env.OCAML_VERSION }}-${{ github.run_id }}
+          restore-keys: jikimi-dune-${{ runner.os }}-${{ runner.arch }}-${{ env.OCAML_VERSION }}-
+
+      - name: Compute OPAM cache fingerprint
+        shell: bash
+        run: ./scripts/opam-cache-fingerprint.sh
+
+      - name: Restore _opam
+        id: cache-opam
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # ratchet:actions/cache/restore@v4
+        with:
+          path: _opam
+          key: jikimi-opam-${{ runner.os }}-${{ runner.arch }}-${{ env.OCAML_VERSION }}-${{ hashFiles('.ci-cache/opam-fingerprint.txt') }}
+
+      - name: Restore OPAM_ROOT
+        id: cache-opamroot
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # ratchet:actions/cache/restore@v4
+        with:
+          path: ${{ env.OPAMROOT }}
+          key: jikimi-opamroot-${{ runner.os }}-${{ runner.arch }}-${{ env.OCAML_VERSION }}-${{ hashFiles('.ci-cache/opam-fingerprint.txt') }}
+
+      - name: Install OPAM
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+        shell: bash
+        run: |
+          OPAM_BIN="opam-${OPAM_VERSION}-x86_64-windows.exe"
+          DOWNLOAD_URL="https://github.com/ocaml/opam/releases/download/${OPAM_VERSION}"
+          curl -fsSL "${DOWNLOAD_URL}/${OPAM_BIN}" -o "${OPAM_BIN}"
+          curl -fsSL "${DOWNLOAD_URL}/${OPAM_BIN}.sig" -o "${OPAM_BIN}.sig"
+          curl -fsSL "https://opam.ocaml.org/opam-dev-pubkey.pgp" -o opam-dev-pubkey.pgp
+          GNUPG_TMP="$(mktemp -d)"
+          mkdir -m 0700 "${GNUPG_TMP}/gnupg"
+          gpg --homedir "${GNUPG_TMP}/gnupg" --batch --quiet --import opam-dev-pubkey.pgp
+          gpg --homedir "${GNUPG_TMP}/gnupg" --batch --verify "${OPAM_BIN}.sig" "${OPAM_BIN}"
+          rm -rf "${GNUPG_TMP}" "${OPAM_BIN}.sig" opam-dev-pubkey.pgp
+          mv "${OPAM_BIN}" /usr/bin/opam.exe
+          chmod +x /usr/bin/opam.exe
+          opam --version
+
+      - name: OPAM Init
+        if: steps.cache-opamroot.outputs.cache-hit != 'true'
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+          OPAMYES: 1
+          OPAMSOLVERTIMEOUT: 600
+        shell: bash
+        run: |
+          opam init --no-setup --bare --disable-shell-hook --disable-sandboxing \
+            --cygwin-local-install --cygwin-location=D:/cygwin
+
+      - name: Create Switch
+        if: steps.cache-opam.outputs.cache-hit != 'true'
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+          OPAMYES: 1
+          OPAMSOLVERTIMEOUT: 600
+        shell: bash
+        run: |
+          opam switch --no-install --packages="ocaml-base-compiler.$OCAML_VERSION" create .
+          eval $(opam env)
+          opam exec -- ocaml -version
+          opam install dune
+
+      - name: Build tree-sitter
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+          CC: x86_64-w64-mingw32-gcc
+        shell: bash
+        run: |
+          eval $(opam env)
+          cd libs/ocaml-tree-sitter-core
+          ./configure
+          ./scripts/download-tree-sitter --lazy
+          PREFIX_TS="$(pwd)/tree-sitter"
+          cd downloads/tree-sitter
+          make PREFIX="$PREFIX_TS" CFLAGS="-O3 -Wall -Wextra"
+          make PREFIX="$PREFIX_TS" install
+
+      - name: Install OPAM dependencies
+        if: steps.cache-opam.outputs.cache-hit != 'true'
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+          CC: x86_64-w64-mingw32-gcc
+        shell: bash
+        run: |
+          eval $(opam env)
+          export CYGWIN_ROOT_BIN=/cygdrive/d/cygwin/bin
+          export CYGWIN_MINGW_BIN=/usr/x86_64-w64-mingw32/sys-root/mingw/bin
+          export PATH="${CYGWIN_ROOT_BIN}:${PATH}:${CYGWIN_MINGW_BIN}"
+          make install-deps-WINDOWS-for-semgrep-core
+          make install-opam-deps
+          opam clean --all-switches --download-cache --logs --repo-cache --untracked --unused-repositories
+
+      - name: Save _opam
+        if: steps.cache-opam.outputs.cache-hit != 'true'
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # ratchet:actions/cache/save@v4
+        with:
+          path: _opam
+          key: ${{ steps.cache-opam.outputs.cache-primary-key }}
+
+      - name: Save OPAM_ROOT
+        if: steps.cache-opamroot.outputs.cache-hit != 'true'
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # ratchet:actions/cache/save@v4
+        with:
+          path: ${{ env.OPAMROOT }}
+          key: ${{ steps.cache-opamroot.outputs.cache-primary-key }}
+
+      - name: Build engine
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+        shell: bash
+        run: |
+          export TREESITTER_INCDIR=$(pwd)/libs/ocaml-tree-sitter-core/tree-sitter/include
+          export TREESITTER_LIBDIR=$(pwd)/libs/ocaml-tree-sitter-core/tree-sitter/lib
+          export PCRE2_INCDIR="/usr/x86_64-w64-mingw32/sys-root/mingw/include/"
+          export CYGWIN_ROOT_BIN="/usr/bin"
+          export PATH="${PATH}:${PCRE2_INCDIR}"
+          for filename in $(find ./languages/ ./libs/ocaml-tree-sitter-core/ -name dune); do
+            grep -v rpath $filename > $filename.new
+            mv $filename.new $filename
+          done
+          # /usr/bin must come before the opam paths, see build-test-windows-x86.yml.
+          PATH="${CYGWIN_ROOT_BIN}:$(opam exec -- printenv PATH)" \
+            dune build --profile release _build/install/default/bin/opengrep-core.exe
+          mkdir -p _jikimi
+          cp _build/install/default/bin/opengrep-core.exe _jikimi/dynamic.exe
+
+      # Try a relink without the mingw runtime and native library DLLs so that
+      # the release is one executable (the product installs one file). If this
+      # fails, the package step falls back to the dynamic build plus DLLs.
+      - name: Relink statically
+        id: static
+        continue-on-error: true
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+        shell: bash
+        run: |
+          export TREESITTER_INCDIR=$(pwd)/libs/ocaml-tree-sitter-core/tree-sitter/include
+          export TREESITTER_LIBDIR=$(pwd)/libs/ocaml-tree-sitter-core/tree-sitter/lib
+          export PCRE2_INCDIR="/usr/x86_64-w64-mingw32/sys-root/mingw/include/"
+          export CYGWIN_ROOT_BIN="/usr/bin"
+          # Hide the import libraries so that only static archives resolve.
+          for dir in /usr/x86_64-w64-mingw32/sys-root/mingw/lib /usr/lib/gcc/x86_64-w64-mingw32/*; do
+            for lib in gmp pcre2-8 zstd winpthread pthread stdc++; do
+              if [ -f "$dir/lib$lib.dll.a" ] && [ -f "$dir/lib$lib.a" ]; then
+                echo "hide $dir/lib$lib.dll.a"
+                mv "$dir/lib$lib.dll.a" "$dir/lib$lib.dll.a.jikimi-hidden"
+              fi
+            done
+          done
+          sed -i 's|(write-file %{targets} "(-ccopt -subsystem -ccopt console)")|(write-file %{targets} "(-ccopt -subsystem -ccopt console -ccopt \\"-link -static\\" -ccopt \\"-link -static-libgcc\\" -ccopt \\"-link -static-libstdc++\\")")|' src/main/dune
+          grep -n 'write-file' src/main/dune
+          PATH="${CYGWIN_ROOT_BIN}:$(opam exec -- printenv PATH)" \
+            dune build --profile release _build/install/default/bin/opengrep-core.exe
+          cp _build/install/default/bin/opengrep-core.exe _jikimi/static.exe
+
+      - name: Package
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
+        shell: bash
+        run: |
+          system_dll() {
+            [ -f "/cygdrive/c/Windows/System32/$1" ]
+          }
+          non_system_dlls() {
+            x86_64-w64-mingw32-objdump -p "$1" | sed -n 's/^[[:space:]]*DLL Name: //p' | sort -u | while read -r dll; do
+              system_dll "$dll" || echo "$dll"
+            done
+          }
+          pkg="jikimi-rule-engine-${ENGINE_VERSION}-windows-amd64"
+          mkdir -p "_jikimi/$pkg"
+          if [ -f _jikimi/static.exe ] && [ -z "$(non_system_dlls _jikimi/static.exe)" ]; then
+            echo "using the static executable"
+            cp _jikimi/static.exe "_jikimi/$pkg/jikimi-rule-engine.exe"
+          else
+            echo "using the dynamic executable with its DLLs"
+            cp _jikimi/dynamic.exe "_jikimi/$pkg/jikimi-rule-engine.exe"
+            # Copy dependencies until the set is closed.
+            mingw=/usr/x86_64-w64-mingw32/sys-root/mingw/bin
+            for round in 1 2 3 4; do
+              for f in "_jikimi/$pkg"/*.exe "_jikimi/$pkg"/*.dll; do
+                [ -f "$f" ] || continue
+                for dll in $(non_system_dlls "$f"); do
+                  [ -f "_jikimi/$pkg/$dll" ] || cp "$mingw/$dll" "_jikimi/$pkg/"
+                done
+              done
+            done
+          fi
+          cp LICENSE COPYRIGHT "_jikimi/$pkg/"
+          echo "imports:"
+          for f in "_jikimi/$pkg"/*.exe "_jikimi/$pkg"/*.dll; do
+            if [ -f "$f" ]; then echo "$f"; x86_64-w64-mingw32-objdump -p "$f" | sed -n 's/^[[:space:]]*DLL Name: /  /p'; fi
+          done
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
+
+      # Run with only the Windows directories on PATH so that a missing DLL
+      # cannot be found in cygwin or the runner's mingw.
+      - name: Check version
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $exe = Join-Path "_jikimi" (Join-Path $env:PKG "jikimi-rule-engine.exe")
+          $out = (& $exe --version | Out-String).Trim()
+          Write-Output "version: $out"
+          if ($LASTEXITCODE -ne 0 -or $out -ne $env:ENGINE_VERSION) {
+            throw "expected $env:ENGINE_VERSION, got '$out' (exit $LASTEXITCODE)"
+          }
+
+      - name: Smoke scan
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          $exe = Join-Path "_jikimi" (Join-Path $env:PKG "jikimi-rule-engine.exe")
+          & $exe scan --metrics=off --json -f tests/windows/rules.yml tests/windows/test.py
+          if ($LASTEXITCODE -ne 0) { throw "scan exit $LASTEXITCODE" }
+
+      - name: Zip
+        shell: bash
+        run: |
+          cd "_jikimi/$PKG"
+          zip -X -9 "../../$PKG.zip" *
+          cd ../..
+          unzip -l "$PKG.zip"
+          sha256sum "$PKG.zip"
+
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # ratchet:actions/upload-artifact@v4
+        with:
+          name: jikimi-windows-amd64
+          path: ${{ env.PKG }}.zip
+          if-no-files-found: error
+
+  release:
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@b14cf4c92620c250e1c074ab0a5800e37df86765 # ratchet:actions/download-artifact@v4
+        with:
+          name: jikimi-windows-amd64
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.zip > SHA256SUMS
+          cat SHA256SUMS
+          version="${RELEASE_TAG#v}"
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --clobber ./*.zip
+            echo "release exists: uploaded the Windows archive; update SHA256SUMS together with the macOS archive"
+          else
+            gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Jikimi rule engine $version" \
+              --notes "Jikimi fork of Opengrep v1.30.2 ($version). Windows x86_64 is built by the jikimi-release workflow; macOS arm64 is uploaded separately. Verify downloads with SHA256SUMS. License: LGPL-2.1 (LICENSE, COPYRIGHT in each archive)." \
+              ./*.zip SHA256SUMS
+          fi
