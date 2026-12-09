@@ -322,10 +322,12 @@ jobs:
         run: |
           $env:PATH = "C:\Windows\System32;C:\Windows"
           $exe = Join-Path "_jikimi" (Join-Path $env:PKG "jikimi-rule-engine.exe")
-          & $exe scan --metrics=off --json -f tests/windows/rules.yml tests/windows/test.py
+          & $exe scan --json --disable-version-check -f tests/windows/rules.yml tests/windows/test.py
           if ($LASTEXITCODE -ne 0) { throw "scan exit $LASTEXITCODE" }
 
       - name: Zip
+        env:
+          BASH_ENV: ${{ github.workspace }}/bash_env.sh
         shell: bash
         run: |
           cd "_jikimi/$PKG"
